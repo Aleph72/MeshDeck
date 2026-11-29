@@ -168,8 +168,10 @@ extern "C" void tdeck_trackball_cursor_restyle(void);          // repaint withou
 extern "C" void tdeck_trackball_cursor_off(void);              // put the arrow away
 extern "C" bool tdeck_trackball_cursor_state(int *x, int *y);  // where it is, if it is up
 extern "C" bool tdeck_trackball_take_scroll(int *dx, int *dy); // roll that hit an edge
-extern "C" bool tdeck_kbdlight_enabled(void);
-extern "C" void tdeck_kbdlight_set_enabled(bool en);
+extern "C" uint8_t tdeck_display_mode();
+extern "C" bool tdeck_display_set_mode(uint8_t mode);
+extern "C" uint8_t tdeck_display_hour(bool start);
+extern "C" bool tdeck_display_set_hour(bool start, uint8_t hour);
 // 12/24-hour clock (src/TDeckClockFormat.cpp). Drives Meshtastic's own
 // config.display.use_12h_clock, so the phone app and the device stay in agreement.
 extern "C" bool tdeck_clock_get_12h(void);
@@ -600,7 +602,7 @@ bool TFTView_320x240::setupUIConfig(const meshtastic_DeviceUIConfig &uiconfig)
 
     // set brightness
     if (displaydriver->hasLight())
-        THIS->setBrightness(db.uiConfig.screen_brightness);
+        THIS->setActiveBrightness(db.uiConfig.screen_brightness);
 
     // set timeout
     THIS->setTimeout(db.uiConfig.screen_timeout);
@@ -636,7 +638,11 @@ bool TFTView_320x240::setupUIConfig(const meshtastic_DeviceUIConfig &uiconfig)
 
     // touch screen calibration data
     uint16_t *parameters = (uint16_t *)db.uiConfig.calibration_data.bytes;
+#if defined(T_DECK) && !defined(CUSTOM_TOUCH_DRIVER)
+    if (displaydriver->hasTouch() && hasSavedTouchCalibration()) {
+#else
     if (db.uiConfig.calibration_data.size == 16 && (parameters[0] || parameters[7])) {
+#endif
 #ifndef IGNORE_CALIBRATION_DATA
         bool done = displaydriver->calibrate(parameters);
         char buf[32];
@@ -1754,12 +1760,25 @@ void TFTView_320x240::createLauncher(void)
     // miscalibrated screen without needing a working touch to reach Settings.
     lv_timer_create(
         [](lv_timer_t *) {
+#if defined(T_DECK) && !defined(CUSTOM_TOUCH_DRIVER)
+            if (THIS->lockCalibrationRunning) {
+                tdeck_calib_request = false;
+                THIS->finishCalibrationFromLock();
+                return;
+            }
+#endif
             if (!tdeck_calib_request)
                 return;
             tdeck_calib_request = false;
             // Only from the lock pad (the requested entry point, and the first screen after a wake).
             if (THIS->lockpad_screen && lv_screen_active() == THIS->lockpad_screen)
                 THIS->startCalibrationFromLock();
+#if defined(T_DECK) && !defined(CUSTOM_TOUCH_DRIVER)
+            else if (lv_screen_active() == THIS->launcher_screen && !THIS->hasSavedTouchCalibration() &&
+                     THIS->displaydriver->beginTouchCalibration()) {
+                THIS->bootCalibrationRunning = THIS->lockCalibrationRunning = true;
+            }
+#endif
         },
         250, NULL); // was 60ms - see note above
 
@@ -1788,9 +1807,18 @@ void TFTView_320x240::createLauncher(void)
         500, NULL);
 #endif
 
-    // Require the PIN at boot. A code is always in effect (default 1234 until the user sets
-    // their own), so effectiveLockPin() is non-zero and the device boots locked. Reuses the
-    // normal unlock path; bootHome above keeps the pad up through the config-sync window.
+#if defined(T_DECK) && !defined(CUSTOM_TOUCH_DRIVER)
+    // Calibration belongs to first-time setup regardless of the selected lock mode.
+    if (!hasSavedTouchCalibration() && displaydriver->beginTouchCalibration()) {
+        bootCalibrationRunning = lockCalibrationRunning = true;
+        return;
+    }
+#endif
+    applyBootLock();
+}
+
+void TFTView_320x240::applyBootLock()
+{
     if (tdeck_lock_keyboard_enabled() && tdeck_lock_mode() != 0) {
         lockDevice();
     } else if (tdeck_lock_mode() == 1) {
@@ -2716,7 +2744,7 @@ void TFTView_320x240::createSettingsScreen(void)
                 return;
             lv_obj_t *s = (lv_obj_t *)lv_event_get_target(e);
             uint32_t v = lv_slider_get_value(s);
-            THIS->setBrightness(v); // live preview while dragging
+            THIS->setActiveBrightness(v); // live preview while dragging
             if (code == LV_EVENT_RELEASED) {
                 THIS->db.uiConfig.screen_brightness = v;
                 THIS->controller->storeUIConfig(THIS->db.uiConfig); // survives reboot
@@ -3058,24 +3086,51 @@ void TFTView_320x240::createSettingsScreen(void)
         },
         LV_EVENT_VALUE_CHANGED, NULL);
 
-    // "Keyboard light" - no software switch. The keyboard's own chip ACCEPTS the I2C brightness
-    // command (it ACKs, i2c_rc=0) but doesn't actually light the backlight from that path on this
-    // hardware - only its built-in Alt+B shortcut drives it (likely a keyboard-firmware quirk:
-    // the PWM write from the I2C callback context doesn't take effect). Rather than ship a switch
-    // that silently does nothing, point people at the shortcut that works. Software control is
-    // parked for a later deep-dive (see src/TDeckKeyboardLight.cpp, left dormant).
-    lv_obj_t *kbdLbl = lv_label_create(settings_screen);
-    lv_label_set_text(kbdLbl, fieldText("Keyboard light", "Luce tastiera", "Luz del teclado"));
-    lv_obj_set_style_text_color(kbdLbl, lv_color_hex(0xffffff), LV_PART_MAIN);
-    lv_obj_align(kbdLbl, LV_ALIGN_TOP_LEFT, 16, 1018);
+#ifdef T_DECK
+    lv_obj_t *profileLabel = lv_label_create(settings_screen);
+    lv_label_set_text(profileLabel, fieldText("Display mode", "Modalità display", "Modo de pantalla"));
+    lv_obj_set_style_text_color(profileLabel, lv_color_hex(0xffffff), LV_PART_MAIN);
+    lv_obj_align(profileLabel, LV_ALIGN_TOP_LEFT, 16, 1018);
 
-    lv_obj_t *kbdHint = lv_label_create(settings_screen);
-    lv_obj_set_width(kbdHint, 288);
-    lv_label_set_long_mode(kbdHint, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_font(kbdHint, &ui_font_montserrat_12, LV_PART_MAIN);
-    lv_label_set_text(kbdHint, fieldText("Press Alt + B to turn the keyboard backlight on or off.", "Premi Alt + B per accendere o spegnere la luce della tastiera.", "Pulsa Alt + B para encender o apagar la luz del teclado."));
-    lv_obj_set_style_text_color(kbdHint, lv_color_hex(0x8e8e93), LV_PART_MAIN);
-    lv_obj_align(kbdHint, LV_ALIGN_TOP_LEFT, 16, 1042);
+    lv_obj_t *profile = lv_dropdown_create(settings_screen);
+    lv_dropdown_set_options(profile, fieldText("Day\nNight\nAuto", "Giorno\nNotte\nAuto", "Día\nNoche\nAuto"));
+    lv_dropdown_set_selected(profile, tdeck_display_mode());
+    lv_obj_set_width(profile, 128);
+    lv_obj_align(profile, LV_ALIGN_TOP_RIGHT, -16, 1008);
+
+    lv_obj_t *scheduleLabel = lv_label_create(settings_screen);
+    lv_label_set_text(scheduleLabel, fieldText("Auto night", "Notte auto", "Noche auto"));
+    lv_obj_set_style_text_color(scheduleLabel, lv_color_hex(0xffffff), LV_PART_MAIN);
+    lv_obj_align(scheduleLabel, LV_ALIGN_TOP_LEFT, 16, 1057);
+    static constexpr char hours[] =
+        "00:00\n01:00\n02:00\n03:00\n04:00\n05:00\n06:00\n07:00\n08:00\n09:00\n10:00\n11:00\n"
+        "12:00\n13:00\n14:00\n15:00\n16:00\n17:00\n18:00\n19:00\n20:00\n21:00\n22:00\n23:00";
+    for (bool start : {true, false}) {
+        auto *hour = lv_dropdown_create(settings_screen);
+        lv_dropdown_set_options_static(hour, hours);
+        lv_dropdown_set_selected(hour, tdeck_display_hour(start));
+        lv_obj_set_size(hour, 90, 34);
+        lv_obj_align(hour, LV_ALIGN_TOP_RIGHT, start ? -112 : -16, 1048);
+        lv_obj_set_style_pad_ver(hour, 5, LV_PART_MAIN);
+        lv_obj_add_event_cb(
+            hour,
+            [](lv_event_t *e) {
+                auto *dropdown = lv_event_get_target_obj(e);
+                const bool start = lv_event_get_user_data(e) != nullptr;
+                if (!tdeck_display_set_hour(start, lv_dropdown_get_selected(dropdown)))
+                    lv_dropdown_set_selected(dropdown, tdeck_display_hour(start));
+            },
+            LV_EVENT_VALUE_CHANGED, start ? scheduleLabel : nullptr);
+    }
+    lv_obj_add_event_cb(
+        profile,
+        [](lv_event_t *e) {
+            auto *dropdown = lv_event_get_target_obj(e);
+            if (!tdeck_display_set_mode(lv_dropdown_get_selected(dropdown)))
+                lv_dropdown_set_selected(dropdown, tdeck_display_mode());
+        },
+        LV_EVENT_VALUE_CHANGED, nullptr);
+#endif
 
     // ---- Trackball cursor (t-ui-firmware#1) ----------------------------------------------
     // A T-Deck Plus owner reported the trackball dead in every direction. It is not broken -
@@ -9541,7 +9596,7 @@ void TFTView_320x240::openFlashlight(void)
         lv_obj_add_event_cb(
             flashlight_screen,
             [](lv_event_t *) {
-                THIS->displaydriver->setBrightness((uint8_t)THIS->flashlight_saved_brightness);
+                THIS->setActiveBrightness(THIS->flashlight_saved_brightness);
                 if (THIS->flashlight_keepawake)
                     lv_timer_pause(THIS->flashlight_keepawake);
             },
@@ -12507,7 +12562,7 @@ void TFTView_320x240::lockGlanceUnlocked(void)
     // lower. Jake: "I had the dim set to 5 percent, slid to unlock, and the whole TDeck
     // remained at 5 percent brightness." Put the user's own setting back explicitly.
     tdeck_hold_dark = false;
-    setBrightness(db.uiConfig.screen_brightness);
+    setActiveBrightness(db.uiConfig.screen_brightness);
     for (lv_obj_t *o : {glance_clock_label, glance_date_label, glance_list}) {
         if (!o)
             continue;
@@ -12598,11 +12653,15 @@ void TFTView_320x240::showLockPad(bool setMode)
     lv_screen_load_anim(lockpad_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
 }
 
-// Alt+C shortcut from the lock pad: run the touch-screen calibration (same routine as the Settings
-// button), then re-show the lock pad. This only bypasses the PIN to *reach* calibration - it does
-// NOT unlock the device; the user still enters their PIN afterwards (now with a working touch).
+// Start an on-demand calibration with Alt+C while the keypad is displayed.
 void TFTView_320x240::startCalibrationFromLock(void)
 {
+#if defined(T_DECK) && !defined(CUSTOM_TOUCH_DRIVER)
+    if (displaydriver->beginTouchCalibration()) {
+        lockCalibrationRunning = true;
+        lv_label_set_text(lock_title_label, "Preparing touch calibration");
+    }
+#else
     uint16_t *parameters = (uint16_t *)db.uiConfig.calibration_data.bytes;
     memset(parameters, 0, 16);            // clear existing data so calibrate() runs the
     displaydriver->calibrate(parameters); // interactive "tap the marker" routine (blocking)
@@ -12621,7 +12680,49 @@ void TFTView_320x240::startCalibrationFromLock(void)
     showLockPad(false);
     lv_obj_invalidate(lockpad_screen); // full-screen damage: repaint over the calibration leftovers
     lv_refr_now(NULL);                 // ...and flush it to the panel immediately
+#endif
 }
+
+#if defined(T_DECK) && !defined(CUSTOM_TOUCH_DRIVER)
+bool TFTView_320x240::hasSavedTouchCalibration() const
+{
+    uint16_t parameters[8];
+    if (db.uiConfig.calibration_data.size != sizeof(parameters))
+        return false;
+    memcpy(parameters, db.uiConfig.calibration_data.bytes, sizeof(parameters));
+    return DisplayDriver::validTouchCalibration(parameters);
+}
+
+void TFTView_320x240::finishCalibrationFromLock()
+{
+    using Result = DisplayDriver::TouchCalibration;
+    uint16_t parameters[8];
+    const Result result = displaydriver->takeTouchCalibration(parameters);
+    if (result == Result::Running)
+        return;
+
+    lockCalibrationRunning = false;
+    if (result == Result::Complete) {
+        memcpy(db.uiConfig.calibration_data.bytes, parameters, sizeof(parameters));
+        db.uiConfig.calibration_data.size = sizeof(parameters);
+        controller->storeUIConfig(db.uiConfig);
+    }
+
+    if (bootCalibrationRunning) {
+        bootCalibrationRunning = false;
+        applyBootLock();
+        if (lockState == LOCK_NONE)
+            lv_screen_load_anim(launcher_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+    } else {
+        tdeck_hold_dark = false;
+        tdeck_input_gated = false;
+        showLockPad(false);
+    }
+    if (lockState == LOCK_ENTRY && result != Result::Complete)
+        lv_label_set_text(lock_title_label, "Calibration incomplete. Alt+C to retry");
+    lv_obj_invalidate(lv_screen_active());
+}
+#endif
 
 void TFTView_320x240::lockpad_event(lv_event_t *e)
 {
@@ -12630,6 +12731,10 @@ void TFTView_320x240::lockpad_event(lv_event_t *e)
     const char *key = lv_buttonmatrix_get_button_text(pad, id);
     if (!key)
         return;
+#if defined(T_DECK) && !defined(CUSTOM_TOUCH_DRIVER)
+    if (THIS->lockCalibrationRunning)
+        return;
+#endif
 
     if (strcmp(key, "OK") == 0) {
         THIS->submitLockPad();
@@ -12687,7 +12792,7 @@ void TFTView_320x240::submitLockPad(void)
         // Same restore as the slide path: the PIN pad can also be reached from a dimmed glance,
         // and leaving through it must not strand the device at the lock brightness.
         tdeck_dim_floor = 0;
-        setBrightness(db.uiConfig.screen_brightness);
+        setActiveBrightness(db.uiConfig.screen_brightness);
         lv_display_trigger_activity(NULL);
         restoreAfterUnlock(); // back to whatever was open when it went to sleep
     } else {
@@ -12723,7 +12828,10 @@ void TFTView_320x240::init_screens(void)
 
     // build our custom launcher and boot into it (tiles open the MUI screens)
     createLauncher();
-    lv_screen_load_anim(launcher_screen, LV_SCR_LOAD_ANIM_NONE, 300, 0, false);
+#if defined(T_DECK) && !defined(CUSTOM_TOUCH_DRIVER)
+    if (!lockCalibrationRunning)
+#endif
+        lv_screen_load_anim(launcher_screen, LV_SCR_LOAD_ANIM_NONE, 300, 0, false);
 
     // re-configuration based on capabilities
     if (!displaydriver->hasLight())
@@ -16400,7 +16508,12 @@ void TFTView_320x240::setTimeout(uint32_t timeout)
 /**
  * @brief Set brightness
  */
-void TFTView_320x240::setBrightness(uint32_t brightness)
+void TFTView_320x240::setActiveBrightness(uint32_t brightness)
+{
+    displaydriver->setActiveBrightness(static_cast<uint8_t>(brightness));
+}
+
+void TFTView_320x240::setBrightness(uint32_t brightness, bool useProfile)
 {
     char buf[32];
     lv_snprintf(buf, sizeof(buf), _("Screen Brightness: %d%%"), uint16_t(round((brightness * 100) / 255.0)));
@@ -16747,7 +16860,7 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
         case eScreenBrightness: {
             int32_t value = lv_slider_get_value(objects.brightness_slider) * 255 / 100;
             if (value != THIS->db.uiConfig.screen_brightness) {
-                THIS->setBrightness(value);
+                THIS->setActiveBrightness(value);
                 THIS->db.uiConfig.screen_brightness = value;
                 THIS->controller->storeUIConfig(THIS->db.uiConfig);
             }
@@ -17002,7 +17115,7 @@ void TFTView_320x240::ui_event_cancel(lv_event_t *e)
             lv_group_focus_obj(objects.basic_settings_brightness_button);
             // revert to old brightness value
             uint32_t old_brightness = THIS->db.uiConfig.screen_brightness;
-            THIS->displaydriver->setBrightness((uint8_t)old_brightness);
+            THIS->setActiveBrightness(old_brightness);
             break;
         }
         case TFTView_320x240::eTheme: {
@@ -17075,7 +17188,7 @@ void TFTView_320x240::ui_event_brightness_slider(lv_event_t *e)
     char buf[20];
     lv_snprintf(buf, sizeof(buf), _("Brightness: %d%%"), (int)lv_slider_get_value(slider));
     lv_label_set_text(objects.settings_brightness_label, buf);
-    THIS->displaydriver->setBrightness((uint8_t)(lv_slider_get_value(slider) * 255 / 100));
+    THIS->setActiveBrightness(lv_slider_get_value(slider) * 255 / 100);
 }
 
 void TFTView_320x240::ui_event_frequency_slot_slider(lv_event_t *e)

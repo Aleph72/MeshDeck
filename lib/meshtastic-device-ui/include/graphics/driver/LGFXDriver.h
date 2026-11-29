@@ -6,6 +6,7 @@
 #include "input/InputDriver.h"
 #include "lvgl_private.h"
 #include "util/ILog.h"
+#include <algorithm>
 #include <functional>
 
 // T-Deck launcher lock/wake gating (defined in TFTView_320x240.cpp):
@@ -25,10 +26,10 @@ extern volatile bool tdeck_hold_dark;
 extern volatile uint8_t tdeck_dim_floor;
 extern volatile bool tdeck_prog_mode;
 
-// Optional "keyboard backlight follows the screen" (src/TDeckKeyboardLight.cpp). Off unless
-// the user switches it on in Settings, and edge-triggered inside, so calling it on every
-// pass costs two comparisons.
+// The keyboard light follows active display use in Night mode.
 extern "C" void tdeck_kbdlight_screen(bool screenOn);
+extern "C" bool tdeck_stayon_active();
+extern "C" bool tdeck_display_night();
 
 constexpr uint32_t defaultLongPressTime = 700; // ms until long press is detected (lvgl default is 400)
 constexpr uint32_t defaultGestureLimit = 10;   // x/y diff pixel until a swipe gesture is detected (lvgl default is 50)
@@ -48,6 +49,11 @@ template <class LGFX> class LGFXDriver : public TFTDriver<LGFX>
     LGFXDriver(const DisplayDriverConfig &cfg);
     void init(DeviceGUI *gui) override;
     bool calibrate(uint16_t parameters[8]) override;
+#if defined(T_DECK) && !defined(CUSTOM_TOUCH_DRIVER)
+    using TouchCalibration = DisplayDriver::TouchCalibration;
+    bool beginTouchCalibration() override;
+    TouchCalibration takeTouchCalibration(uint16_t (&parameters)[8]) override;
+#endif
     bool hasTouch(void) override;
     bool hasButton(void) override { return lgfx->hasButton(); }
     bool hasLight(void) override { return lgfx->light(); }
@@ -57,6 +63,9 @@ template <class LGFX> class LGFXDriver : public TFTDriver<LGFX>
 
     uint8_t getBrightness(void) override { return lgfx->getBrightness(); }
     void setBrightness(uint8_t brightness) override;
+#ifdef T_DECK
+    void setActiveBrightness(uint8_t brightness) override;
+#endif
 
     uint16_t getScreenTimeout() override { return screenTimeout / 1000; }
     void setScreenTimeout(uint16_t timeout) override { screenTimeout = timeout * 1000; };
@@ -79,6 +88,22 @@ template <class LGFX> class LGFXDriver : public TFTDriver<LGFX>
     lv_color_t *buf1;
     lv_color_t *buf2;
     bool calibrating;
+#ifdef T_DECK
+    uint8_t currentTargetBrightness() const;
+    bool useDisplayProfile = false;
+#endif
+#if defined(T_DECK) && !defined(CUSTOM_TOUCH_DRIVER)
+    void drawTouchCalibrationTarget();
+    void serviceTouchCalibration();
+
+    TouchCalibration touchCalibrationResult = TouchCalibration::Invalid;
+    uint32_t calibrationStart = 0, calibrationLastPoll = 0;
+    uint32_t calibrationSumX = 0, calibrationSumY = 0;
+    uint16_t calibrationPoints[8] = {};
+    uint8_t calibrationRotation = 0, calibrationCorner = 0, calibrationSamples = 0;
+    bool calibrationNeedsRelease = true;
+    bool calibrationTargetPending = false;
+#endif
 };
 
 template <class LGFX> LGFX *LGFXDriver<LGFX>::lgfx = nullptr;
@@ -110,12 +135,21 @@ template <class LGFX> bool LGFXDriver<LGFX>::hasTouch(void)
 
 template <class LGFX> void LGFXDriver<LGFX>::task_handler(void)
 {
+#if defined(T_DECK) && !defined(CUSTOM_TOUCH_DRIVER)
+    if (touchCalibrationResult == TouchCalibration::Running) {
+        serviceTouchCalibration();
+        return;
+    }
+#endif
     // handle display timeout (never while BT programming mode is up — dimming there dead-ends
     // the user: touch gets gated and the trackball-double-click wake isn't active on that screen)
     if (!tdeck_prog_mode &&
         ((screenTimeout > 0 && lv_display_get_inactive_time(NULL) > screenTimeout) || powerSaving ||
          (DisplayDriver::view->isScreenLocked()) || tdeck_hold_dark)) {
         // sleep screen only if there are means for wakeup
+#ifdef T_DECK
+        tdeck_kbdlight_screen(false);
+#endif
         if (DisplayDriver::view->getInputDriver()->hasPointerDevice() || hasTouch() ||
             DisplayDriver::view->getInputDriver()->hasKeyboardDevice() || hasButton()) {
             if (hasLight()) {
@@ -141,8 +175,6 @@ template <class LGFX> void LGFXDriver<LGFX>::task_handler(void)
                 // and the visible slider ignored every touch.
                 if (tdeck_hold_dark || (floor == 0 && lgfx->getBrightness() == 0)) {
                     tdeck_input_gated = true;
-                    if (floor == 0)
-                        tdeck_kbdlight_screen(false); // keys go dark with the screen
                 }
             }
             // no BL pin defined to control brightness, so show blank screen instead
@@ -163,10 +195,16 @@ template <class LGFX> void LGFXDriver<LGFX>::task_handler(void)
             }
         }
     } else {
+#ifdef T_DECK
+        const uint8_t target = currentTargetBrightness();
+        if (lgfx->getBrightness() != target)
+            lgfx->setBrightness(target);
+#else
         if (lgfx->getBrightness() < lastBrightness) {
             lgfx->setBrightness(lastBrightness);
             lastBrightness = lgfx->getBrightness();
         }
+#endif
         // ⚠️ CLEAR THE GATE UNCONDITIONALLY, not only on the brightness-recovery edge.
         // Reaching this branch means the screen is LIT and not timing out, so a gate left set
         // here is a visible UI that silently ignores every touch - Jake hit exactly that
@@ -179,7 +217,9 @@ template <class LGFX> void LGFXDriver<LGFX>::task_handler(void)
         // Screen is lit. Deliberately outside the if above so this also covers the very
         // first pass after boot, where nothing has dimmed yet and so there is no
         // brightness change to hang the "screen came back" moment off.
-        tdeck_kbdlight_screen(true);
+#ifdef T_DECK
+        tdeck_kbdlight_screen(!tdeck_stayon_active() && lgfx->getBrightness() > 0);
+#endif
     }
 
     if (!calibrating) {
@@ -490,10 +530,116 @@ template <class LGFX> void LGFXDriver<LGFX>::init_lgfx(void)
     }
 }
 
+#if defined(T_DECK) && !defined(CUSTOM_TOUCH_DRIVER)
+template <class LGFX> bool LGFXDriver<LGFX>::beginTouchCalibration()
+{
+    if (!hasTouch() || touchCalibrationResult == TouchCalibration::Running)
+        return false;
+
+    calibrationStart = calibrationLastPoll = lv_tick_get();
+    calibrationCorner = calibrationSamples = 0;
+    calibrationNeedsRelease = calibrationTargetPending = true;
+    touchCalibrationResult = TouchCalibration::Running;
+    return true;
+}
+
+template <class LGFX> void LGFXDriver<LGFX>::drawTouchCalibrationTarget()
+{
+    const bool right = calibrationCorner & 2;
+    const bool bottom = calibrationCorner & 1;
+    const int x = right ? lgfx->width() - 1 : 0;
+    const int y = bottom ? lgfx->height() - 1 : 0;
+    const int dx = right ? -1 : 1;
+    const int dy = bottom ? -1 : 1;
+
+    const auto previousDatum = lgfx->getTextDatum();
+    lgfx->fillScreen(TFT_BLACK);
+    lgfx->setTextDatum(textdatum_t::middle_center);
+    lgfx->setTextSize(1);
+    lgfx->setTextColor(TFT_WHITE, TFT_BLACK);
+    lgfx->drawString("Tap the arrow tip", lgfx->width() / 2, lgfx->height() / 2);
+    lgfx->setTextDatum(previousDatum);
+    lgfx->drawLine(x, y, x + 24 * dx, y + 24 * dy, TFT_CYAN);
+    lgfx->drawLine(x, y, x + 16 * dx, y, TFT_CYAN);
+    lgfx->drawLine(x, y, x, y + 16 * dy, TFT_CYAN);
+}
+
+template <class LGFX> void LGFXDriver<LGFX>::serviceTouchCalibration()
+{
+    if (calibrationTargetPending) {
+        // Match LovyanGFX's raw coordinate frame, outside the LVGL render pass.
+        calibrationRotation = lgfx->getRotation();
+        const auto panelRotation = lgfx->panel()->config().offset_rotation;
+        const auto touchRotation = lgfx->touch()->config().offset_rotation;
+        lgfx->setRotation(((touchRotation ^ panelRotation) & 4) | (-(touchRotation + panelRotation) & 3));
+        lgfx->setBrightness(currentTargetBrightness());
+        drawTouchCalibrationTarget();
+        calibrationTargetPending = false;
+    }
+
+    const uint32_t now = lv_tick_get();
+    if (now - calibrationStart >= 45000) {
+        touchCalibrationResult = TouchCalibration::TimedOut;
+    } else if (now - calibrationLastPoll >= 12) {
+        calibrationLastPoll = now;
+        lgfx::touch_point_t point;
+        const bool pressed = lgfx->getTouchRaw(&point);
+        if (calibrationNeedsRelease) {
+            if (!pressed) {
+                calibrationNeedsRelease = false;
+                if (calibrationCorner == 4) {
+                    touchCalibrationResult = TouchCalibration::Invalid;
+                    if (DisplayDriver::validTouchCalibration(calibrationPoints)) {
+                        lgfx->panel()->setCalibrate(calibrationPoints);
+                        touchCalibrationResult = TouchCalibration::Complete;
+                    }
+                }
+            }
+        } else if (!pressed) {
+            calibrationSamples = 0;
+        } else {
+            if (calibrationSamples &&
+                (abs(int32_t(point.x) - int32_t(calibrationSumX / calibrationSamples)) > 20 ||
+                 abs(int32_t(point.y) - int32_t(calibrationSumY / calibrationSamples)) > 20)) {
+                calibrationSamples = 0;
+            }
+            if (!calibrationSamples)
+                calibrationSumX = calibrationSumY = 0;
+            calibrationSumX += point.x;
+            calibrationSumY += point.y;
+            if (++calibrationSamples == 4) {
+                calibrationPoints[2 * calibrationCorner] = calibrationSumX / calibrationSamples;
+                calibrationPoints[2 * calibrationCorner + 1] = calibrationSumY / calibrationSamples;
+                calibrationSamples = 0;
+                calibrationNeedsRelease = true;
+                if (++calibrationCorner < 4)
+                    drawTouchCalibrationTarget();
+            }
+        }
+    }
+    if (touchCalibrationResult != TouchCalibration::Running) {
+        lgfx->setRotation(calibrationRotation);
+        lv_display_trigger_activity(this->display);
+    }
+}
+
+template <class LGFX>
+DisplayDriver::TouchCalibration LGFXDriver<LGFX>::takeTouchCalibration(uint16_t (&parameters)[8])
+{
+    if (touchCalibrationResult == TouchCalibration::Complete)
+        memcpy(parameters, calibrationPoints, sizeof(calibrationPoints));
+    return touchCalibrationResult;
+}
+#endif
+
 template <class LGFX> bool LGFXDriver<LGFX>::calibrate(uint16_t parameters[8])
 {
 #ifndef CUSTOM_TOUCH_DRIVER
+#if defined(T_DECK)
+    if (std::any_of(parameters, parameters + 8, [](uint16_t value) { return value != 0; })) {
+#else
     if (parameters[0] || parameters[7]) {
+#endif
         ILOG_DEBUG("setting touch screen calibration data");
         lgfx->setTouchCalibrate(parameters);
     } else {
@@ -520,9 +666,27 @@ template <class LGFX> bool LGFXDriver<LGFX>::calibrate(uint16_t parameters[8])
 
 template <class LGFX> void LGFXDriver<LGFX>::setBrightness(uint8_t brightness)
 {
+#ifdef T_DECK
+    useDisplayProfile = false;
+#endif
     lgfx->setBrightness(brightness);
     lastBrightness = brightness;
 }
+
+#ifdef T_DECK
+template <class LGFX> uint8_t LGFXDriver<LGFX>::currentTargetBrightness() const
+{
+    constexpr uint32_t nightBrightnessLimit = 64;
+    return useDisplayProfile && tdeck_display_night() ? std::min(lastBrightness, nightBrightnessLimit) : lastBrightness;
+}
+
+template <class LGFX> void LGFXDriver<LGFX>::setActiveBrightness(uint8_t brightness)
+{
+    useDisplayProfile = true;
+    lastBrightness = brightness;
+    lgfx->setBrightness(currentTargetBrightness());
+}
+#endif
 
 template <class LGFX> void LGFXDriver<LGFX>::printConfig(void)
 {

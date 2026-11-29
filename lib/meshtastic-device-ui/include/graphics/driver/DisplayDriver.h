@@ -16,6 +16,31 @@ class DisplayDriver
     DisplayDriver(uint16_t width, uint16_t height);
     virtual void init(DeviceGUI *gui);
     virtual bool calibrate(uint16_t parameters[8]) { return false; }
+#if defined(T_DECK) && !defined(CUSTOM_TOUCH_DRIVER)
+    enum class TouchCalibration { Running, Complete, TimedOut, Invalid };
+    virtual bool beginTouchCalibration() { return false; }
+    virtual TouchCalibration takeTouchCalibration(uint16_t (&parameters)[8]) { return TouchCalibration::Invalid; }
+
+    static bool validTouchCalibration(const uint16_t (&points)[8])
+    {
+        // Raw corners are ordered TL, BL, TR, BR. Require a convex quadrilateral
+        // with meaningful area at each corner before passing it to the affine solver.
+        constexpr unsigned next[] = {1, 3, 0, 2};
+        bool positive = false;
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned j = next[i], k = next[j];
+            const int32_t dx1 = int32_t(points[2 * j]) - points[2 * i];
+            const int32_t dy1 = int32_t(points[2 * j + 1]) - points[2 * i + 1];
+            const int32_t dx2 = int32_t(points[2 * k]) - points[2 * j];
+            const int32_t dy2 = int32_t(points[2 * k + 1]) - points[2 * j + 1];
+            const int64_t cross = int64_t(dx1) * dy2 - int64_t(dy1) * dx2;
+            if ((cross > -400 && cross < 400) || (i && (cross > 0) != positive))
+                return false;
+            positive = cross > 0;
+        }
+        return true;
+    }
+#endif
     virtual bool hasTouch(void) { return false; }
     virtual bool hasButton(void) { return false; }
     virtual bool hasLight(void) { return false; }
@@ -26,6 +51,7 @@ class DisplayDriver
 
     virtual uint8_t getBrightness() { return 255; }
     virtual void setBrightness(uint8_t timeout) {}
+    virtual void setActiveBrightness(uint8_t brightness) { setBrightness(brightness); }
 
     virtual uint16_t getScreenTimeout() { return 0; }
     virtual void setScreenTimeout(uint16_t timeout) {}

@@ -711,7 +711,14 @@ class TFTView_320x240 : public MeshtasticView
     void sendLocationNow(void);          // Settings: broadcast my position once, now
     void refreshLockGlance(bool force);  // clock always; rows only when they changed, or forced
     void lockGlanceUnlocked(void);       // slide completed: PIN pad, or straight in
+    void applyBootLock();
     void startCalibrationFromLock(void); // Alt+C from the pad: run touch calibration, then re-lock
+#if defined(T_DECK) && !defined(CUSTOM_TOUCH_DRIVER)
+    void finishCalibrationFromLock();
+    bool hasSavedTouchCalibration() const;
+    bool lockCalibrationRunning = false;
+    bool bootCalibrationRunning = false;
+#endif
     void submitLockPad(void);            // OK pressed on the pad
     void updateLockDisplay(void);        // refresh the masked digits label
     uint32_t effectiveLockPin(void);     // stored PIN, or the 7272 default when unset
@@ -841,7 +848,8 @@ class TFTView_320x240 : public MeshtasticView
     void setLocale(meshtastic_Language lang);
     void setLanguage(meshtastic_Language lang);
     void setTimeout(uint32_t timeout);
-    void setBrightness(uint32_t brightness);
+    void setBrightness(uint32_t brightness, bool useProfile = false);
+    void setActiveBrightness(uint32_t brightness);
     void setTheme(uint32_t theme);
     void storeNodeOptions(void);
     void eraseChat(uint32_t channelOrNode);
