@@ -8,6 +8,8 @@ local function draw()
   local n = math.floor(value() / 100)
   screen.label(1, 94, 65, string.format("%02d:%02d.%d", math.floor(n / 600), math.floor(n / 10) % 60, n % 10), 0xffffff)
   screen.label(4, 43, 151, running and "PAUSE" or "START", 0xffffff)
+  screen.label(7, 94, 97, running and "RUNNING" or (elapsed > 0 and "PAUSED" or "READY"),
+    running and 0x30d158 or 0x95a4b8)
 end
 function on_open()
   screen.label(6, 105, 25, "Stopwatch", 0x5ac8fa)

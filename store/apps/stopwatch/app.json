@@ -1,1 +1,1 @@
-{"id":"stopwatch","name":"Stopwatch","version":1,"description":"Offline stopwatch with start, pause and reset.","permissions":[],"api":1}
+{"id":"stopwatch","name":"Stopwatch","version":2,"description":"Offline stopwatch with a running and paused indicator.","permissions":[],"api":1}
