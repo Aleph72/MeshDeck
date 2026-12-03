@@ -20,15 +20,15 @@ Home and Weather show the firmware interface rendered at T-Deck Plus resolution 
 
 ## T-Deck Plus beta
 
-The beta candidate uses MeshDeck UI **2026.11.26.6** on the **LILYGO T-Deck Plus with LoRa, ESP32-S3 and 16 MB of flash**. First installation from both the LILYGO factory firmware and official Meshtastic was tested in Chrome on one device. The tests covered restoring a full backup, preserving touchscreen calibration across a restart and exchanging LoRa node information. Direct-message delivery on a clean installation still needs confirmation.
+The public beta uses MeshDeck UI **2026.11.29.1** on the **LILYGO T-Deck Plus with LoRa, ESP32-S3 and 16 MB of flash**. Clean installation in Chrome, automatic touchscreen calibration before the PIN, calibration persistence and bidirectional direct messaging were verified on one device. Day, Night and Auto display modes are included.
 
-The [web installer preview](https://meshdeck.preparacionrealista.es/) shows the installation flow. Firmware installation is disabled on the public preview. A first installation erases internal flash, so back up your configuration, channels and keys before testing. At the first PIN screen, **press Alt+C to calibrate the touchscreen**, then enter the default PIN **1234** after the keypad returns.
+**[Install MeshDeck in Chrome or Edge](https://meshdeck.preparacionrealista.es/)** or download the [beta package and release notes on GitHub](https://github.com/Aleph72/MeshDeck/releases/tag/t-deck-plus-2026.11.29.1). A first installation erases internal flash, so back up your configuration, channels and keys before testing. If the device stays in download mode after installation, press Reset with the trackball released. Complete the four touchscreen calibration targets before entering the default PIN **1234**. If calibration times out, use **Alt+C** to retry.
 
 ## Roadmap
 
 | Stage | Work |
 | --- | --- |
-| **T-Deck Plus beta** | Repeat installation and recovery on a second unit, confirm direct-message delivery on a clean device, and complete the beta installation and troubleshooting guide. |
+| **T-Deck Plus beta** | Repeat installation and recovery on a second unit, extend stability and battery testing, and complete the beta troubleshooting guide. |
 | **Shared input and setup** | Make first boot, calibration, PIN entry, Home and Settings usable with touchscreen or physical controls. Reuse the same screen logic across devices. |
 | **First additional models** | Evaluate **RAK WisMesh TAP V2** for touch-only use and **LILYGO T-LoRa Pager** for keyboard and rotary navigation. Validate installation, recovery and messaging on each device. |
 | **Further hardware** | Evaluate **Seeed Wio Tracker L2 Pro**, **Elecrow ThinkNode M9** and the original **T-Deck**. Explore **T-Deck Pro** as a separate e-paper adaptation. |
