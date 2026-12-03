@@ -7,7 +7,7 @@ the Store yet.
 
 ## Package format (API 1)
 
-- `catalog.json`: signed catalog envelope containing app IDs, display names,
+- `catalog.json`: backward-compatible API 1 catalog containing app IDs, display names,
   integer versions, descriptions, required API, permissions, sizes and SHA-256 hashes.
 - `packages/<id>.json`: individually signed envelope containing the same
   entry and the base64-encoded Lua source.
@@ -23,6 +23,25 @@ using any metadata. App IDs are lowercase, strictly restricted to safe
 characters. API 1 permits no network, location or radio permissions. Scripts
 are limited to 8 KiB; envelopes to 64 KiB. The private signing key must be
 kept outside the Git checkout, backed up securely and never published.
+
+## API 2: reviewed native capability
+
+`catalog-v2.json` is the signed catalog for firmware that supports native
+capabilities. The API 1 catalog stays unchanged for earlier firmware.
+The only API 2 application is **Repeaters**: ID `repeaters`, explicit
+`repeater-directory` permission, and an exact signed marker instead of an
+executable Lua script. Firmware verifies the installed package before
+dispatching to the reviewed native repeater directory. No Lua script receives
+network, GPS, radio or filesystem permissions.
+
+Repeaters is not a default Home tile. Install it from Store, open it from Home
+or Installed, and explicitly select Update to retrieve the public HearHam
+directory over authenticated HTTPS. GPS is used locally to calculate distances;
+coordinates are not sent to HearHam. The cached directory is retained on microSD
+when the app is removed, so reinstalling does not discard existing offline data.
+The native backend is linked in compatible firmware but its screen, queue,
+GPS processing and download are activated only while the installed app is open.
+This is an optional feature gate, not dynamic native machine-code loading.
 
 ## Build and test
 
