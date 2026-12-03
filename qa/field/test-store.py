@@ -93,16 +93,17 @@ class SignedStore(unittest.TestCase):
         dest = store.install(self.root, self.public, card, "stopwatch")
         meta_path = self.root / "apps/stopwatch/app.json"
         meta = json.loads(meta_path.read_bytes())
-        meta["version"] = 2
+        next_version = meta["version"] + 1
+        meta["version"] = next_version
         meta_path.write_text(json.dumps(meta))
         store.build(self.root, key)
         store.install(self.root, self.public, card, "stopwatch")
-        self.assertEqual(store.verified_app(dest.read_bytes(), self.public)["version"], 2)
+        self.assertEqual(store.verified_app(dest.read_bytes(), self.public)["version"], next_version)
         self.catalog.write_bytes(old_catalog)
         self.package.write_bytes(old_package)
         with self.assertRaisesRegex(ValueError, "downgrade refused"):
             store.install(self.root, self.public, card, "stopwatch")
-        self.assertEqual(store.verified_app(dest.read_bytes(), self.public)["version"], 2)
+        self.assertEqual(store.verified_app(dest.read_bytes(), self.public)["version"], next_version)
 
     def test_source_matches_signed_payload(self):
         pkg = store.verified(self.package.read_bytes(), self.public)
