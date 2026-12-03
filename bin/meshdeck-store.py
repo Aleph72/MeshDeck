@@ -15,6 +15,7 @@ MAX_SCRIPT = 8192
 MAX_APPS = 24
 MAX_ENVELOPE = 65536
 DOMAIN = b"MeshDeck Store v1\n"
+NATIVE_REPEATER_MARKER = b"-- MeshDeck native repeater directory v1\n"
 
 
 def canonical(obj):
@@ -41,7 +42,10 @@ def validate_meta(m):
         require(isinstance(m[field], str) and 0 < len(m[field]) <= limit and
                 all(32 <= ord(c) < 127 for c in m[field]), "invalid " + field)
     require(type(m["version"]) is int and 1 <= m["version"] <= 2147483647, "invalid version")
-    require(type(m["api"]) is int and m["api"] == 1 and m["permissions"] == [], "unsupported API or permissions")
+    require(type(m["api"]) is int and (
+        (m["api"] == 1 and m["id"] != "repeaters" and m["permissions"] == []) or
+        (m["api"] == 2 and m["id"] == "repeaters" and m["permissions"] == ["repeater-directory"])
+    ), "unsupported API or permissions")
 
 
 def signed(payload, key):
@@ -74,6 +78,7 @@ def package_entry(meta, script):
     validate_meta(meta)
     require(0 < len(script) <= MAX_SCRIPT and b"\x00" not in script, "invalid script")
     script.decode("utf-8")
+    require(meta["api"] != 2 or script == NATIVE_REPEATER_MARKER, "invalid native capability marker")
     return dict(meta, bytes=len(script), sha256=hashlib.sha256(script).hexdigest())
 
 
@@ -94,7 +99,10 @@ def build(root, key):
         path.write_bytes(blob)
         entries.append(entry)
     require(0 < len(entries) <= MAX_APPS, "catalog size")
-    (root / "catalog.json").write_bytes(signed({"type": "catalog", "apps": entries}, key))
+    legacy = [e for e in entries if e["api"] == 1]
+    require(legacy, "API 1 catalog must not be empty")
+    (root / "catalog.json").write_bytes(signed({"type": "catalog", "apps": legacy}, key))
+    (root / "catalog-v2.json").write_bytes(signed({"type": "catalog", "apps": entries}, key))
 
 
 def check(root, public):
@@ -112,6 +120,18 @@ def check(root, public):
         require(set(package) == {"type", "entry", "script"} and package["type"] == "app", "invalid package")
         require(package["entry"] == entry, "catalog/package mismatch")
         require(package_entry(meta, decode(package["script"])) == entry, "script integrity mismatch")
+    current = root / "catalog-v2.json"
+    if current.exists():
+        newer = verified(current.read_bytes(), public)
+        require(newer.get("type") == "catalog" and isinstance(newer.get("apps"), list)
+                and 0 < len(newer["apps"]) <= MAX_APPS, "invalid API 2 catalog")
+        require([e for e in newer["apps"] if e.get("api") == 1] == entries, "legacy catalog mismatch")
+        ids = set()
+        for e in newer["apps"]:
+            require(e["id"] not in ids, "duplicate id")
+            ids.add(e["id"])
+            require(verified_app((root / "packages" / (e["id"] + ".json")).read_bytes(), public) == e,
+                    "catalog/package mismatch")
     return len(entries)
 
 
@@ -127,7 +147,7 @@ def verified_app(blob, public):
 def install(root, public, card, app_id):
     """Reference card layout: one signed file, validate before replacing it."""
     require(re.fullmatch(r"[a-z][a-z0-9-]{0,22}", app_id), "invalid id")
-    catalog = verified((root / "catalog.json").read_bytes(), public)
+    catalog = verified((root / ("catalog-v2.json" if app_id == "repeaters" else "catalog.json")).read_bytes(), public)
     require(catalog.get("type") == "catalog", "invalid catalog")
     entries = [e for e in catalog["apps"] if e["id"] == app_id]
     require(len(entries) == 1, "app not in catalog")
@@ -172,7 +192,14 @@ def main():
     if args.command == "build":
         parser.error("--key required for build") if args.key is None else None
         build(args.root, args.key)
-    print(f"Verified {check(args.root, args.root / 'public-key.pem')} app(s)")
+    public = args.root / "public-key.pem"
+    legacy = check(args.root, public)
+    current = args.root / "catalog-v2.json"
+    if current.exists():
+        count = len(verified(current.read_bytes(), public)["apps"])
+        print(f"Verified {legacy} API 1 app(s), {count} current app(s)")
+    else:
+        print(f"Verified {legacy} app(s)")
 
 
 if __name__ == "__main__":
