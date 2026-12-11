@@ -11,6 +11,71 @@
 #include <AudioGeneratorRTTTL.h>
 #include <AudioGeneratorWAV.h>
 #include <AudioOutputI2S.h>
+#ifdef ESP32
+#include <driver/i2s.h>
+#include <esp_heap_caps.h>
+
+class SafeAudioOutputI2S : public AudioOutputI2S
+{
+  public:
+    SafeAudioOutputI2S() : AudioOutputI2S(1, EXTERNAL_I2S) {}
+
+    bool begin() override
+    {
+        if (i2sOn)
+            return true;
+        i2s_config_t cfg = {};
+        cfg.mode = static_cast<i2s_mode_t>(I2S_MODE_MASTER | I2S_MODE_TX);
+        cfg.sample_rate = 44100;
+        cfg.bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT;
+        cfg.channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT;
+        cfg.communication_format = lsb_justified ? I2S_COMM_FORMAT_STAND_MSB : I2S_COMM_FORMAT_STAND_I2S;
+        cfg.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
+        cfg.dma_buf_count = dma_buf_count;
+        cfg.dma_buf_len = 128;
+        cfg.use_apll = use_apll == APLL_ENABLE;
+        cfg.tx_desc_auto_clear = true;
+        cfg.fixed_mclk = use_mclk;
+        cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
+        cfg.bits_per_chan = I2S_BITS_PER_CHAN_DEFAULT;
+        esp_err_t err = i2s_driver_install(static_cast<i2s_port_t>(portNo), &cfg, 0, nullptr);
+        while (err == ESP_ERR_NO_MEM && cfg.dma_buf_count > 2) {
+            cfg.dma_buf_count /= 2;
+            LOG_WARN("I2S retry with %d DMA buffers", cfg.dma_buf_count);
+            err = i2s_driver_install(static_cast<i2s_port_t>(portNo), &cfg, 0, nullptr);
+        }
+        if (err != ESP_OK) {
+            LOG_WARN("I2S install failed: %d, DMA free=%u largest=%u", err, (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+            return false;
+        }
+        i2s_pin_config_t pins = {};
+        pins.mck_io_num = mclkPin;
+        pins.bck_io_num = bclkPin;
+        pins.ws_io_num = wclkPin;
+        pins.data_out_num = doutPin;
+        pins.data_in_num = I2S_PIN_NO_CHANGE;
+        err = i2s_set_pin(static_cast<i2s_port_t>(portNo), &pins);
+        if (err == ESP_OK)
+            err = i2s_zero_dma_buffer(static_cast<i2s_port_t>(portNo));
+        if (err != ESP_OK) {
+            LOG_WARN("I2S setup failed: %d", err);
+            i2s_driver_uninstall(static_cast<i2s_port_t>(portNo));
+            return false;
+        }
+        err = i2s_set_sample_rates(static_cast<i2s_port_t>(portNo), AdjustI2SRate(hertz));
+        if (err != ESP_OK) {
+            LOG_WARN("I2S sample rate failed: %d", err);
+            i2s_driver_uninstall(static_cast<i2s_port_t>(portNo));
+            return false;
+        }
+        dma_buf_count = cfg.dma_buf_count;
+        LOG_INFO("I2S ready with %d DMA buffers", dma_buf_count);
+        i2sOn = true;
+        return true;
+    }
+};
+#endif
 #include <ESP8266SAM.h>
 
 #ifdef USE_XL9555
@@ -33,7 +98,8 @@ class AudioThread : public concurrency::OSThread
         setCPUFast(true);
         rtttlFile = std::unique_ptr<AudioFileSourcePROGMEM>(new AudioFileSourcePROGMEM(data, len));
         i2sRtttl = std::unique_ptr<AudioGeneratorRTTTL>(new AudioGeneratorRTTTL());
-        i2sRtttl->begin(rtttlFile.get(), audioOut.get());
+        if (!i2sRtttl->begin(rtttlFile.get(), audioOut.get()))
+            stop();
     }
 
     // Also handles actually playing the RTTTL, needs to be called in loop
@@ -136,7 +202,11 @@ class AudioThread : public concurrency::OSThread
   private:
     void initOutput()
     {
+#ifdef ESP32
+        audioOut = std::unique_ptr<AudioOutputI2S>(new SafeAudioOutputI2S());
+#else
         audioOut = std::unique_ptr<AudioOutputI2S>(new AudioOutputI2S(1, AudioOutputI2S::EXTERNAL_I2S));
+#endif
         audioOut->SetPinout(DAC_I2S_BCK, DAC_I2S_WS, DAC_I2S_DOUT, DAC_I2S_MCLK);
         audioOut->SetGain(0.2);
     };
